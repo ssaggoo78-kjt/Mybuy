@@ -12,6 +12,9 @@ package com.whatdidibuy.app
  *  - 제목 후보에서 "N원 적립", "배송비", "구매확정 완료", "리뷰 작성" 같은 잡음 문구를 제외합니다.
  *  - 배송상태 매핑을 정리(결제완료→배송준비, 배송중→배송중, 배송완료/구매확정→도착완료, 취소/반품/환불→반품/취소).
  *  - 주문 URL·제목·가격·날짜 기준 중복 제거로 같은 주문 카드가 여러 번 저장되지 않게 합니다.
+ *
+ * v1.0.3:
+ *  - 알리익스프레스 주문목록 URL을 현재 리다이렉트되는 주소(ko.aliexpress.com/s/order/index)로 갱신.
  */
 object MallExtractors {
 
@@ -28,7 +31,7 @@ object MallExtractors {
         MallPreset("naver", "네이버쇼핑", "KR", "KRW", "https://orders.pay.naver.com/home"),
         MallPreset("11st", "11번가", "KR", "KRW", "https://buy.11st.co.kr/my11st/order/OrderList.tmall"),
         MallPreset("gmarket", "G마켓", "KR", "KRW", "https://myg.gmarket.co.kr/"),
-        MallPreset("aliexpress", "알리익스프레스", "CN", "USD", "https://www.aliexpress.com/p/order/index.html"),
+        MallPreset("aliexpress", "알리익스프레스", "CN", "USD", "https://ko.aliexpress.com/s/order/index"),
         MallPreset("temu", "테무", "CN", "KRW", "https://www.temu.com/bgt_orders.html")
     )
 

@@ -8,6 +8,7 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -15,6 +16,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -43,6 +46,14 @@ import kotlin.math.roundToInt
  *  - 저장 전 체크박스 미리보기 다이얼로그(전체 선택/해제, 선택한 항목만 저장)
  *  - '⬇️ 더 불러오기' 자동 스크롤(뷰포트 85%씩 0.9초 간격, 3회 연속 높이 변화 없음 또는 최대 15단계/사용자 중지 시 정지)
  *  - onPause/onDestroy에서 스캔·자동 스크롤을 안전하게 정리
+ *
+ * v1.0.3 웹뷰 호환 수정:
+ *  - WebView 기본 UA에서 `; wv`·`Version/X.X` 토큰만 제거해 표준 모바일 Chrome UA로 요청
+ *  - shouldOverrideUrlLoading: http/https는 WebView 안에서 유지, intent://는 browser_fallback_url로,
+ *    aliexpress://·coupang://·market://·tel: 같은 외부 앱 스킴은 ERR_UNKNOWN_URL_SCHEME 없이 조용히 차단
+ *  - 상단 바에 ↻ 새로고침 버튼 추가, 메인 프레임 onReceivedError 시 상태바에 안내 표시
+ *  - useWideViewPort / loadWithOverviewMode / setSupportMultipleWindows(false) /
+ *    javaScriptCanOpenWindowsAutomatically / LOAD_DEFAULT 설정
  */
 class OrderImporterActivity : AppCompatActivity() {
 
@@ -55,6 +66,7 @@ class OrderImporterActivity : AppCompatActivity() {
         private const val AUTO_SCROLL_INTERVAL_MS = 900L
         private const val AUTO_SCROLL_MAX_STEPS = 15
         private const val AUTO_SCROLL_STABLE_LIMIT = 3
+        private const val BLOCKED_NOTICE_THROTTLE_MS = 4000L
 
         private const val LABEL_EXTRACT_DEFAULT = "✨ 이 화면 주문내역 가져오기"
         private const val LABEL_AUTO_SCROLL_START = "⬇️ 더 불러오기"
@@ -87,6 +99,10 @@ class OrderImporterActivity : AppCompatActivity() {
 
     // ---- 미리보기 다이얼로그 ----
     private var previewDialog: AlertDialog? = null
+
+    // ---- v1.0.3: 페이지 로드 오류 · 외부 앱 스킴 차단 ----
+    private var lastMainFrameError: String? = null
+    private var lastBlockedNoticeAt = -1L
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -179,8 +195,25 @@ class OrderImporterActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#0F172A"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val btnRefresh = Button(this).apply {
+            text = "↻"
+            contentDescription = "새로고침"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(Color.parseColor("#F1F5F9"))
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(36)
+            ).apply { marginStart = dp(6) }
+            setOnClickListener { reloadCurrentPage() }
+        }
         topBar.addView(btnBack)
         topBar.addView(titleTv)
+        topBar.addView(btnRefresh)
         root.addView(topBar)
 
         // 안내 배너
@@ -204,6 +237,13 @@ class OrderImporterActivity : AppCompatActivity() {
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            // v1.0.3: 표준 모바일 Chrome처럼 보이도록 WebView 표시(; wv, Version/X.X)를 뺀 UA 사용
+            cleanUserAgent(settings.userAgentString)?.let { settings.userAgentString = it }
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.setSupportMultipleWindows(false)
+            settings.javaScriptCanOpenWindowsAutomatically = true
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
@@ -211,6 +251,7 @@ class OrderImporterActivity : AppCompatActivity() {
                     stopAutoScroll(notify = false)
                     lastScanItems = JSONArray()
                     detectedCount = 0
+                    lastMainFrameError = null
                     statusTv.text = "현재 화면 확인 중..."
                     if (!extractInFlight) btnExtract.text = LABEL_EXTRACT_DEFAULT
                 }
@@ -219,6 +260,33 @@ class OrderImporterActivity : AppCompatActivity() {
                     super.onPageFinished(view, url)
                     if (!activityResumed || destroyed) return
                     schedulePoll(SCAN_AFTER_LOAD_MS)
+                }
+
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val url = request?.url?.toString() ?: return false
+                    return handleUrlLoading(view, url)
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    val u = url ?: return false
+                    return handleUrlLoading(view, u)
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (destroyed || request?.isForMainFrame != true) return
+                    val desc = error?.description?.toString()?.trim().orEmpty()
+                    lastMainFrameError = buildString {
+                        append("⚠️ 페이지를 불러오지 못했어요")
+                        if (desc.isNotBlank()) append(" (").append(desc).append(")")
+                        append(" · ↻ 새로고침을 눌러 다시 시도해 주세요")
+                    }
+                    if (::statusTv.isInitialized) updateStatusBar()
                 }
             }
             webChromeClient = WebChromeClient()
@@ -398,6 +466,7 @@ class OrderImporterActivity : AppCompatActivity() {
     }
 
     private fun updateStatusBar(range: String = dateRange(lastScanItems)) {
+        val loadError = lastMainFrameError
         val text = when {
             autoScrolling -> {
                 if (detectedCount > 0) {
@@ -411,12 +480,16 @@ class OrderImporterActivity : AppCompatActivity() {
                 val r = if (range.isNotBlank()) " ($range)" else ""
                 "현재 화면 감지: ${detectedCount}건$r"
             }
+            !loadError.isNullOrBlank() -> loadError
             else -> "현재 화면 감지: 0건 (주문목록 화면으로 이동·로그인해 주세요)"
         }
         statusTv.text = text
         if (autoScrolling) {
             statusTv.setBackgroundColor(Color.parseColor("#EEF2FF"))
             statusTv.setTextColor(Color.parseColor("#4338CA"))
+        } else if (detectedCount == 0 && !loadError.isNullOrBlank()) {
+            statusTv.setBackgroundColor(Color.parseColor("#FEF2F2"))
+            statusTv.setTextColor(Color.parseColor("#B91C1C"))
         } else {
             statusTv.setBackgroundColor(Color.parseColor("#F1F5F9"))
             statusTv.setTextColor(Color.parseColor("#334155"))
@@ -709,6 +782,83 @@ class OrderImporterActivity : AppCompatActivity() {
                 Toast.LENGTH_SHORT
             ).show()
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // v1.0.3: 새로고침 · 외부 앱 스킴 차단 · UA 정리
+    // ---------------------------------------------------------------------
+
+    private fun reloadCurrentPage() {
+        if (destroyed || !::webView.isInitialized) return
+        lastMainFrameError = null
+        if (::statusTv.isInitialized) statusTv.text = "새로고침 중..."
+        val current = webView.url
+        if (!current.isNullOrBlank() && current.startsWith("http", ignoreCase = true)) {
+            webView.reload()
+        } else {
+            webView.loadUrl(preset.orderListUrl)
+        }
+    }
+
+    /**
+     * true = WebView가 직접 처리(=이동 안 함 / 외부 처리), false = WebView 안에서 그대로 연다.
+     */
+    private fun handleUrlLoading(view: WebView?, url: String): Boolean {
+        val u = url.trim()
+        val lower = u.lowercase(Locale.ROOT)
+        if (lower.startsWith("http://") || lower.startsWith("https://") ||
+            lower.startsWith("about:") || lower.startsWith("blob:") ||
+            lower.startsWith("data:") || lower.startsWith("javascript:")
+        ) {
+            return false
+        }
+        if (lower.startsWith("intent:")) {
+            return handleIntentUrl(view, u)
+        }
+        // aliexpress://, tmall://, coupang://, market://, tel: 등 외부 앱 딥링크는 조용히 막는다
+        notifyBlockedExternal()
+        return true
+    }
+
+    private fun handleIntentUrl(view: WebView?, url: String): Boolean {
+        try {
+            val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+            val fallback = intent.getStringExtra("browser_fallback_url")?.trim().orEmpty()
+            if (fallback.startsWith("http://", ignoreCase = true) ||
+                fallback.startsWith("https://", ignoreCase = true)
+            ) {
+                view?.loadUrl(fallback)
+                return true
+            }
+        } catch (e: Exception) {
+            // 해석에 실패해도 WebView 오류 화면 대신 조용히 넘어간다
+        }
+        notifyBlockedExternal()
+        return true
+    }
+
+    private fun notifyBlockedExternal() {
+        if (destroyed || isFinishing) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastBlockedNoticeAt >= 0 && now - lastBlockedNoticeAt < BLOCKED_NOTICE_THROTTLE_MS) return
+        lastBlockedNoticeAt = now
+        Toast.makeText(this, "외부 앱 이동을 막고 웹으로 계속 엽니다", Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * WebView 기본 UA에서 모바일 WebView 표시(`; wv`)와 `Version/X.X` 토큰만 제거해
+     * 표준 모바일 Chrome UA처럼 만든다. (Chrome 버전은 기기 UA 값을 그대로 사용)
+     * 정리 결과가 UA처럼 보이지 않으면 null을 돌려 원본을 유지하게 한다.
+     */
+    private fun cleanUserAgent(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        var ua = raw
+        ua = ua.replace(Regex(";\\s*wv(?=\\s*[;)])"), "")
+        ua = ua.replace(Regex("(?<=\\()\\s*wv\\s*;\\s*"), "")
+        ua = ua.replace(Regex("\\bVersion/[0-9.]+\\s*"), "")
+        ua = ua.replace(Regex("\\s{2,}"), " ").trim()
+        if (!ua.contains("Mozilla", ignoreCase = true) || !ua.contains("Chrome/", ignoreCase = true)) return null
+        return ua
     }
 
     private fun dp(value: Int): Int =
