@@ -121,6 +121,9 @@
     }
     .btn-p { background: var(--primary); border-color: var(--primary); color: #fff; }
     .btn-d { color: #dc2626; border-color: #fecaca; }
+    .btn-csv { background: #ecfdf5; border-color: #a7f3d0; color: #047857; }
+    .list-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 2px 2px 10px; }
+    .list-tools .hint { font-size: 12px; color: var(--muted); font-weight: 600; }
 
     /* Mall Importer Grid */
     .mall-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
@@ -219,6 +222,11 @@
           <button class="chip cn" onclick="setFilter('CN', this)">🇨🇳 중국직구</button>
           <button class="chip" onclick="setFilter('FAV', this)">⭐ 단골템</button>
         </div>
+      </div>
+
+      <div class="list-tools">
+        <span class="hint" id="listHint">목록 0건</span>
+        <button class="btn btn-csv" onclick="exportCsv()">📊 엑셀(CSV) 다운로드</button>
       </div>
 
       <div id="listBox"></div>
@@ -396,6 +404,17 @@
     function openImporter(key) { if (hasNative()) AndroidBridge.openOrderImporter(key); }
     function openUrl(u) { if (hasNative()) AndroidBridge.openExternalUrl(u); else window.open(u, "_blank"); }
 
+    function exportCsv() {
+      if (!hasNative()) return;
+      try {
+        const res = JSON.parse(AndroidBridge.exportCsv());
+        if (res && res.ok) toast("📊 저장할 폴더를 고르면 CSV 파일이 저장돼요 (" + res.count + "건)");
+        else if (res && res.error) toast(res.error);
+      } catch (e) {
+        toast("CSV 내보내기를 시작하지 못했어요.");
+      }
+    }
+
     function loadList() {
       if (!hasNative()) return;
       const q = document.getElementById("qIn").value.trim();
@@ -403,6 +422,7 @@
       const fav = CUR_FILTER === "FAV";
       CUR_ITEMS = JSON.parse(AndroidBridge.getPurchases(q, reg, "", fav, "date_desc"));
       if (!q && CUR_FILTER === "all") document.getElementById("topCnt").textContent = CUR_ITEMS.length + "개";
+      document.getElementById("listHint").textContent = "목록 " + CUR_ITEMS.length + "건";
 
       const box = document.getElementById("listBox");
       if (!CUR_ITEMS.length) {

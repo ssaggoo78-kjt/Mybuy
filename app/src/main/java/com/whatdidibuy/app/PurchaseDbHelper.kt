@@ -295,7 +295,8 @@ class PurchaseDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
         region: String = "",
         delivery: String = "",
         favoriteOnly: Boolean = false,
-        sort: String = "date_desc"
+        sort: String = "date_desc",
+        limit: Int = 500
     ): String {
         val where = mutableListOf<String>()
         val args = mutableListOf<String>()
@@ -339,7 +340,8 @@ class PurchaseDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
         val sql = buildString {
             append("SELECT * FROM purchases")
             if (where.isNotEmpty()) append(" WHERE ").append(where.joinToString(" AND "))
-            append(" ORDER BY ").append(orderBy).append(" LIMIT 500")
+            append(" ORDER BY ").append(orderBy)
+            if (limit > 0) append(" LIMIT ").append(limit)
         }
 
         val arr = JSONArray()

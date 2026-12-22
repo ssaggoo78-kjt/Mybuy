@@ -14,7 +14,9 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
@@ -22,6 +24,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var db: PurchaseDbHelper
     private var pendingSharedText: String? = null
+    private var pendingCsvJson: String? = null
+
+    // 엑셀(CSV) 내보내기: 저장 위치 선택(SAF) — Android 10+ 추가 권한 불필요
+    private val csvSaveLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        if (uri != null) writeCsvToUri(uri)
+    }
 
     private val updateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -107,7 +117,107 @@ class MainActivity : AppCompatActivity() {
         return enabled.contains(packageName)
     }
 
+    // ---------------------------------------------------------------------
+    // 엑셀(CSV) 다운로드: UTF-8 BOM 포함이라 Windows/Mac 엑셀에서 한글 깨짐 없음
+    // ---------------------------------------------------------------------
+    private fun writeCsvToUri(uri: Uri) {
+        val json = pendingCsvJson
+        pendingCsvJson = null
+        if (json == null) return
+        try {
+            val arr = JSONArray(json)
+            val sb = StringBuilder()
+            sb.append(
+                csvRow(
+                    listOf(
+                        "번호", "구매일", "상품명", "별칭", "쇼핑몰", "구분", "카테고리",
+                        "금액", "통화", "원화환산", "수량", "배송상태", "주문번호", "운송장번호",
+                        "메모", "상품링크", "단골템", "출처"
+                    )
+                )
+            )
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val region = when (o.optString("region", "")) {
+                    "CN" -> "중국직구"
+                    "GLOBAL" -> "해외"
+                    else -> "국내"
+                }
+                val price = o.optDouble("price", 0.0)
+                val priceStr = if (price % 1.0 == 0.0) price.toLong().toString() else price.toString()
+                sb.append(
+                    csvRow(
+                        listOf(
+                            o.optLong("id", 0L).toString(),
+                            o.optString("purchase_date", ""),
+                            o.optString("title", ""),
+                            o.optString("alias", ""),
+                            o.optString("mall", ""),
+                            region,
+                            o.optString("category", ""),
+                            priceStr,
+                            o.optString("currency", "KRW"),
+                            o.optInt("krw_price", 0).toString(),
+                            o.optInt("quantity", 1).toString(),
+                            o.optString("delivery_status", ""),
+                            o.optString("order_no", ""),
+                            o.optString("tracking_no", ""),
+                            o.optString("memo", ""),
+                            o.optString("product_url", ""),
+                            if (o.optBoolean("is_favorite", false)) "Y" else "N",
+                            o.optString("source_type", "")
+                        )
+                    )
+                )
+            }
+            val out = contentResolver.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("파일을 열 수 없습니다")
+            out.use { os ->
+                // UTF-8 BOM: 엑셀에서 한글 깨짐 방지
+                os.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
+                os.write(sb.toString().toByteArray(Charsets.UTF_8))
+            }
+            Toast.makeText(this@MainActivity, "📊 엑셀용 CSV 저장 완료! (${arr.length()}건)", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this@MainActivity, "CSV 저장 실패: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun csvRow(fields: List<String>): String {
+        return fields.joinToString(",") { raw ->
+            val needsQuote = raw.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
+            if (needsQuote) "\"" + raw.replace("\"", "\"\"") + "\"" else raw
+        } + "\r\n"
+    }
+
     inner class AndroidBridge {
+
+        @JavascriptInterface
+        fun exportCsv(): String {
+            return try {
+                val json = db.queryPurchasesJson("", "", "", false, "date_desc", 0)
+                val arr = JSONArray(json)
+                if (arr.length() == 0) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "저장된 구매 내역이 없어 CSV로 내보낼 항목이 없어요.", Toast.LENGTH_SHORT).show()
+                    }
+                    return JSONObject().put("ok", false).toString()
+                }
+                runOnUiThread {
+                    pendingCsvJson = json
+                    val name = "내가뭘샀지_구매내역_${PurchaseDbHelper.todayStr()}.csv"
+                    try {
+                        csvSaveLauncher.launch(name)
+                    } catch (e: Exception) {
+                        pendingCsvJson = null
+                        Toast.makeText(this@MainActivity, "저장 화면을 열 수 없어요: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                JSONObject().put("ok", true).put("count", arr.length()).toString()
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", e.message ?: "CSV 준비 실패").toString()
+            }
+        }
 
         @JavascriptInterface
         fun getPurchases(q: String, region: String, delivery: String, favOnly: Boolean, sort: String): String {
