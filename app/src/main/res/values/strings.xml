@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">내가 뭘 샀지?</string>
+    <string name="notif_listener_label">내가 뭘 샀지? (주문·배송 알림 자동기록)</string>
+</resources>
