@@ -14,6 +14,20 @@ import kotlin.math.roundToInt
 
 class PurchaseDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
+    /** v1.0.4: 중복 대조용으로 읽어 둔 기존 구매 행. */
+    data class MatchRow(
+        val id: Long,
+        val title: String,
+        val mall: String,
+        val date: String,
+        val krw: Int,
+        val orderNo: String,
+        val status: String,
+        val tracking: String,
+        val url: String,
+        val thumb: String
+    )
+
     companion object {
         private const val DB_NAME = "whatdidibuy.db"
         private const val DB_VERSION = 1
@@ -190,9 +204,77 @@ class PurchaseDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
         }
     }
 
+    private fun loadMatchRows(db: SQLiteDatabase): MutableList<MatchRow> {
+        val rows = ArrayList<MatchRow>()
+        db.rawQuery(
+            "SELECT id, title, mall, purchase_date, krw_price, order_no, delivery_status, tracking_no, product_url, thumbnail_url FROM purchases",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                rows.add(
+                    MatchRow(
+                        id = c.getLong(0),
+                        title = c.getString(1) ?: "",
+                        mall = c.getString(2) ?: "",
+                        date = (c.getString(3) ?: "").take(10),
+                        krw = c.getInt(4),
+                        orderNo = c.getString(5) ?: "",
+                        status = c.getString(6) ?: "",
+                        tracking = c.getString(7) ?: "",
+                        url = c.getString(8) ?: "",
+                        thumb = c.getString(9) ?: ""
+                    )
+                )
+            }
+        }
+        return rows
+    }
+
+    private fun itemKrw(obj: JSONObject): Int {
+        val raw = obj.optInt("krw_price", 0)
+        if (raw > 0) return raw
+        val price = obj.optDouble("price", 0.0)
+        if (price.isNaN() || price <= 0.0) return 0
+        val currency = obj.optString("currency", "KRW").trim().uppercase(Locale.ROOT)
+        val fx = FX_DEFAULT[currency] ?: 1.0
+        return (price * fx).roundToInt()
+    }
+
+    private fun findMatch(obj: JSONObject, rows: List<MatchRow>): MatchRow? {
+        val title = obj.optString("title", "").trim()
+        if (title.length < 2) return null
+        val mall = obj.optString("mall", "기타").trim().ifBlank { "기타" }
+        val date = obj.optString("purchase_date", "").trim().take(10)
+        val orderNo = obj.optString("order_no", "").trim()
+        val krw = itemKrw(obj)
+        for (r in rows) {
+            if (OrderMatch.isDuplicate(mall, title, date, krw, orderNo, r.mall, r.title, r.date, r.krw, r.orderNo)) return r
+        }
+        return null
+    }
+
+    /**
+     * v1.0.4: 감지된 주문 목록에서 "이미 저장된" 항목을 표시한다.
+     * 반환 배열은 items와 같은 길이이고 true = 이미 저장됨(중복).
+     * 판정 규칙은 insertBatchDedup과 동일한 OrderMatch를 사용한다.
+     */
+    fun existingFlags(items: JSONArray): BooleanArray {
+        val n = items.length()
+        val flags = BooleanArray(n)
+        if (n == 0) return flags
+        val rows = loadMatchRows(readableDatabase)
+        for (i in 0 until n) {
+            val obj = items.optJSONObject(i) ?: continue
+            flags[i] = findMatch(obj, rows) != null
+        }
+        return flags
+    }
+
     /**
      * 알림 자동수집 / 인앱 과거주문 불러오기용 중복방지 일괄 저장.
      * 반환: Triple(신규등록, 상태갱신, 중복스킵)
+     * v1.0.4: SQL LIKE 대신 OrderMatch(주문번호+상품명, 없으면 몰+날짜+상품명+금액)로 통일해
+     * 미리보기의 '이미 저장' 판정과 실제 저장 결과가 어긋나지 않게 한다.
      */
     fun insertBatchDedup(arr: JSONArray, sourceType: String): Triple<Int, Int, Int> {
         var imported = 0
@@ -201,6 +283,7 @@ class PurchaseDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
         val db = writableDatabase
         db.beginTransaction()
         try {
+            val rows = loadMatchRows(db)
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val title = obj.optString("title", "").trim()
@@ -215,51 +298,20 @@ class PurchaseDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
                 val newTrack = obj.optString("tracking_no", "").trim()
                 val newUrl = obj.optString("product_url", "").trim()
                 val newThumb = obj.optString("thumbnail_url", "").trim()
-                val krwPrice = obj.optInt("krw_price", 0)
+                val krwPrice = itemKrw(obj)
 
-                // 중복 확인: (1) 주문번호+상품명, (2) 같은 몰+같은 날짜+상품명 앞 14글자
-                var matchId = -1L
-                var curStatus = ""
-                var curTrack = ""
-                var curUrl = ""
-                var curThumb = ""
-
-                val prefix = if (title.length >= 12) title.take(12) + "%" else title
-                val cursor = if (orderNo.isNotBlank()) {
-                    db.rawQuery(
-                        "SELECT id, delivery_status, tracking_no, product_url, thumbnail_url FROM purchases " +
-                            "WHERE mall = ? AND ((order_no = ? AND title LIKE ?) OR (purchase_date = ? AND title LIKE ?)) LIMIT 1",
-                        arrayOf(mall, orderNo, prefix, pdate, prefix)
-                    )
-                } else {
-                    db.rawQuery(
-                        "SELECT id, delivery_status, tracking_no, product_url, thumbnail_url FROM purchases " +
-                            "WHERE mall = ? AND purchase_date = ? AND (title LIKE ? OR (krw_price = ? AND krw_price > 0)) LIMIT 1",
-                        arrayOf(mall, pdate, prefix, krwPrice.toString())
-                    )
-                }
-
-                cursor.use { c ->
-                    if (c.moveToFirst()) {
-                        matchId = c.getLong(0)
-                        curStatus = c.getString(1) ?: ""
-                        curTrack = c.getString(2) ?: ""
-                        curUrl = c.getString(3) ?: ""
-                        curThumb = c.getString(4) ?: ""
-                    }
-                }
-
-                if (matchId > 0) {
+                val match = findMatch(obj, rows)
+                if (match != null) {
                     val ups = ContentValues()
-                    if ((STATUS_RANK[newStatus] ?: 0) > (STATUS_RANK[curStatus] ?: 0)) {
+                    if ((STATUS_RANK[newStatus] ?: 0) > (STATUS_RANK[match.status] ?: 0)) {
                         ups.put("delivery_status", newStatus)
                     }
-                    if (newTrack.isNotBlank() && curTrack.isBlank()) ups.put("tracking_no", newTrack)
-                    if (newUrl.isNotBlank() && curUrl.isBlank()) ups.put("product_url", newUrl)
-                    if (newThumb.isNotBlank() && curThumb.isBlank()) ups.put("thumbnail_url", newThumb)
+                    if (newTrack.isNotBlank() && match.tracking.isBlank()) ups.put("tracking_no", newTrack)
+                    if (newUrl.isNotBlank() && match.url.isBlank()) ups.put("product_url", newUrl)
+                    if (newThumb.isNotBlank() && match.thumb.isBlank()) ups.put("thumbnail_url", newThumb)
                     if (ups.size() > 0) {
                         ups.put("updated_at", nowStr())
-                        db.update("purchases", ups, "id = ?", arrayOf(matchId.toString()))
+                        db.update("purchases", ups, "id = ?", arrayOf(match.id.toString()))
                         updated++
                     } else {
                         skipped++
@@ -268,7 +320,27 @@ class PurchaseDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
                 }
 
                 obj.put("source_type", sourceType)
-                if (upsertFromJson(obj) > 0) imported++ else skipped++
+                val newId = upsertFromJson(obj)
+                if (newId > 0) {
+                    imported++
+                    // 같은 배치 안에서도 중복 판정되도록 새 행을 목록에 반영
+                    rows.add(
+                        MatchRow(
+                            id = newId,
+                            title = title,
+                            mall = mall,
+                            date = pdate,
+                            krw = krwPrice,
+                            orderNo = orderNo,
+                            status = newStatus,
+                            tracking = newTrack,
+                            url = newUrl,
+                            thumb = newThumb
+                        )
+                    )
+                } else {
+                    skipped++
+                }
             }
             db.setTransactionSuccessful()
         } finally {

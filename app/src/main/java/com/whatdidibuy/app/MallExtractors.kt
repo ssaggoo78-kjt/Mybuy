@@ -15,6 +15,9 @@ package com.whatdidibuy.app
  *
  * v1.0.3:
  *  - 알리익스프레스 주문목록 URL을 현재 리다이렉트되는 주소(ko.aliexpress.com/s/order/index)로 갱신.
+ *
+ * v1.0.4:
+ *  - G마켓 주문목록 URL 수정: myg.gmarket.co.kr(NXDOMAIN) → my.gmarket.co.kr.
  */
 object MallExtractors {
 
@@ -30,7 +33,7 @@ object MallExtractors {
         MallPreset("coupang", "쿠팡", "KR", "KRW", "https://mc.coupang.com/ssr/desktop/order/list"),
         MallPreset("naver", "네이버쇼핑", "KR", "KRW", "https://orders.pay.naver.com/home"),
         MallPreset("11st", "11번가", "KR", "KRW", "https://buy.11st.co.kr/my11st/order/OrderList.tmall"),
-        MallPreset("gmarket", "G마켓", "KR", "KRW", "https://myg.gmarket.co.kr/"),
+        MallPreset("gmarket", "G마켓", "KR", "KRW", "https://my.gmarket.co.kr/"),
         MallPreset("aliexpress", "알리익스프레스", "CN", "USD", "https://ko.aliexpress.com/s/order/index"),
         MallPreset("temu", "테무", "CN", "KRW", "https://www.temu.com/bgt_orders.html")
     )

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -54,6 +55,13 @@ import kotlin.math.roundToInt
  *  - 상단 바에 ↻ 새로고침 버튼 추가, 메인 프레임 onReceivedError 시 상태바에 안내 표시
  *  - useWideViewPort / loadWithOverviewMode / setSupportMultipleWindows(false) /
  *    javaScriptCanOpenWindowsAutomatically / LOAD_DEFAULT 설정
+ *
+ * v1.0.4:
+ *  - 실시간 상태바에 저장된 주문과 대조한 `신규 N건 · 이미 저장 M건` 표시 (PurchaseDbHelper.existingFlags + OrderMatch)
+ *  - 미리보기 다이얼로그: 이미 저장된 항목은 기본 미체크 + '이미 저장됨' 라벨/회색 표시, 수동 체크/해제 가능
+ *  - 쿠팡: `🚀 쿠팡 전체 불러오기 (API)` 버튼으로 WebView 안에서 same-origin fetch
+ *    (`/ssr/api/myorders/model`, 로그인 쿠키 재사용)로 주문목록 전체를 페이지 단위로 수집.
+ *    진행률(`쿠팡 불러오는 중... N페이지 (M건)`)·중지 지원, 실패/형식 변경 시 기존 DOM 추출기로 자동 폴백.
  */
 class OrderImporterActivity : AppCompatActivity() {
 
@@ -71,6 +79,11 @@ class OrderImporterActivity : AppCompatActivity() {
         private const val LABEL_EXTRACT_DEFAULT = "✨ 이 화면 주문내역 가져오기"
         private const val LABEL_AUTO_SCROLL_START = "⬇️ 더 불러오기"
         private const val LABEL_AUTO_SCROLL_STOP = "⏹ 멈추기"
+
+        private const val API_POLL_INTERVAL_MS = 350L
+        private const val LABEL_API_FETCH = "🚀 쿠팡 전체 불러오기 (API)"
+        private const val LABEL_API_STOP = "⏹ 불러오기 중지"
+        private const val API_FAIL_NOTICE = "API 응답 제한 — 화면 추출 모드로 전환"
     }
 
     private lateinit var webView: WebView
@@ -79,6 +92,8 @@ class OrderImporterActivity : AppCompatActivity() {
     private lateinit var statusTv: TextView
     private lateinit var btnExtract: Button
     private lateinit var btnAutoScroll: Button
+    private var btnApiFetch: Button? = null
+    private var dbHelper: PurchaseDbHelper? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activityResumed = false
@@ -90,6 +105,16 @@ class OrderImporterActivity : AppCompatActivity() {
     private var scrollScanScheduled = false
     private var lastScanItems: JSONArray = JSONArray()
     private var detectedCount = 0
+
+    // ---- v1.0.4: 신규/이미 저장 대조 ----
+    private var existingCount = 0
+
+    // ---- v1.0.4: 쿠팡 API 불러오기 ----
+    private var apiFetching = false
+    private var apiResultActive = false
+    private var apiNotice = ""
+    private var apiPages = 0
+    private var apiCount = 0
 
     // ---- 자동 스크롤 상태 ----
     private var autoScrolling = false
@@ -107,8 +132,48 @@ class OrderImporterActivity : AppCompatActivity() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!activityResumed || destroyed) return
-            scanNow()
+            if (!apiFetching && !apiResultActive) scanNow()
             mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+        }
+    }
+
+    /** v1.0.4: WebView 안 쿠팡 API 수집 상태를 주기적으로 읽어 상태바에 진행률을 표시한다. */
+    private val apiPollRunnable = object : Runnable {
+        override fun run() {
+            if (!apiFetching || destroyed) return
+            if (!activityResumed) {
+                mainHandler.postDelayed(this, 1000L)
+                return
+            }
+            val self: Runnable = this
+            webView.evaluateJavascript(CoupangApi.buildStateJs()) { raw ->
+                if (destroyed || isFinishing || !apiFetching) return@evaluateJavascript
+                val obj = parseJsObject(raw)
+                if (obj == null) {
+                    mainHandler.postDelayed(self, API_POLL_INTERVAL_MS)
+                    return@evaluateJavascript
+                }
+                when (obj.optString("status", "")) {
+                    "running" -> {
+                        apiPages = obj.optInt("pages", apiPages)
+                        apiCount = obj.optInt("count", apiCount)
+                        updateStatusBar()
+                        mainHandler.postDelayed(self, API_POLL_INTERVAL_MS)
+                    }
+                    "done" -> {
+                        apiPages = obj.optInt("pages", apiPages)
+                        apiCount = obj.optInt("count", apiCount)
+                        val items = obj.optJSONArray("items") ?: JSONArray()
+                        finishCoupangApiFetch(items, obj)
+                    }
+                    "error" -> finishCoupangApiFetch(JSONArray(), obj)
+                    "none" -> {
+                        apiFetching = false
+                        handleCoupangApiFailure("상태 없음")
+                    }
+                    else -> mainHandler.postDelayed(self, API_POLL_INTERVAL_MS)
+                }
+            }
         }
     }
 
@@ -251,7 +316,18 @@ class OrderImporterActivity : AppCompatActivity() {
                     stopAutoScroll(notify = false)
                     lastScanItems = JSONArray()
                     detectedCount = 0
+                    existingCount = 0
                     lastMainFrameError = null
+                    // v1.0.4: 페이지 이동 시 API 결과/알림 상태 초기화
+                    if (apiFetching) {
+                        apiFetching = false
+                        mainHandler.removeCallbacks(apiPollRunnable)
+                        btnApiFetch?.text = LABEL_API_FETCH
+                    }
+                    apiResultActive = false
+                    apiNotice = ""
+                    apiPages = 0
+                    apiCount = 0
                     statusTv.text = "현재 화면 확인 중..."
                     if (!extractInFlight) btnExtract.text = LABEL_EXTRACT_DEFAULT
                 }
@@ -309,10 +385,35 @@ class OrderImporterActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#334155"))
             setBackgroundColor(Color.parseColor("#F1F5F9"))
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            maxLines = 2
+            maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
         }
         root.addView(statusTv)
+
+        // v1.0.4: 쿠팡 API 전체 불러오기 버튼 (쿠팡일 때만 표시)
+        if (preset.key == "coupang") {
+            val apiRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(dp(10), dp(6), dp(10), 0)
+                setBackgroundColor(Color.parseColor("#F8FAFC"))
+            }
+            val apiBtn = Button(this).apply {
+                text = LABEL_API_FETCH
+                isAllCaps = false
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.parseColor("#0E7490"))
+                setPadding(dp(8), 0, dp(8), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(42)
+                )
+                setOnClickListener { onCoupangApiClicked() }
+            }
+            btnApiFetch = apiBtn
+            apiRow.addView(apiBtn)
+            root.addView(apiRow)
+        }
 
         // 하단 버튼 바: [미리보기·저장] + [더 불러오기]
         val bottomBar = LinearLayout(this).apply {
@@ -357,6 +458,10 @@ class OrderImporterActivity : AppCompatActivity() {
         activityResumed = true
         scanInFlight = false
         schedulePoll(300L)
+        if (apiFetching) {
+            mainHandler.removeCallbacks(apiPollRunnable)
+            mainHandler.postDelayed(apiPollRunnable, 300L)
+        }
     }
 
     override fun onPause() {
@@ -370,13 +475,24 @@ class OrderImporterActivity : AppCompatActivity() {
         destroyed = true
         activityResumed = false
         stopPolling()
+        mainHandler.removeCallbacks(apiPollRunnable)
         stopAutoScroll(notify = false)
         mainHandler.removeCallbacksAndMessages(null)
         previewDialog?.let { d ->
             if (d.isShowing) d.dismiss()
         }
         previewDialog = null
+        dbHelper?.close()
+        dbHelper = null
         super.onDestroy()
+    }
+
+    private fun db(): PurchaseDbHelper {
+        val existing = dbHelper
+        if (existing != null) return existing
+        val created = PurchaseDbHelper(this)
+        dbHelper = created
+        return created
     }
 
     // ---------------------------------------------------------------------
@@ -407,7 +523,7 @@ class OrderImporterActivity : AppCompatActivity() {
         requestExtract { items, error ->
             scanInFlight = false
             if (destroyed || isFinishing || isDestroyed) return@requestExtract
-            if (error == null && items != null) applyScanResult(items)
+            if (error == null && items != null && !apiFetching && !apiResultActive) applyScanResult(items)
             onDone?.invoke()
         }
     }
@@ -454,45 +570,68 @@ class OrderImporterActivity : AppCompatActivity() {
     private fun applyScanResult(items: JSONArray) {
         lastScanItems = items
         detectedCount = items.length()
+        // v1.0.4: 저장된 주문과 대조해 신규/이미 저장 건수 계산
+        val flags = try {
+            db().existingFlags(items)
+        } catch (e: Exception) {
+            BooleanArray(detectedCount)
+        }
+        existingCount = flags.count { it }
         val range = dateRange(items)
         updateStatusBar(range)
         if (!extractInFlight) {
-            btnExtract.text = if (detectedCount > 0) {
-                "✨ 감지된 ${detectedCount}건 미리보기 · 저장"
-            } else {
-                LABEL_EXTRACT_DEFAULT
+            val newCount = (detectedCount - existingCount).coerceAtLeast(0)
+            btnExtract.text = when {
+                detectedCount <= 0 -> LABEL_EXTRACT_DEFAULT
+                newCount > 0 -> "✨ 신규 ${newCount}건 미리보기 · 저장"
+                else -> "✨ 저장된 ${detectedCount}건 미리보기"
             }
         }
     }
 
     private fun updateStatusBar(range: String = dateRange(lastScanItems)) {
         val loadError = lastMainFrameError
+        val newCount = (detectedCount - existingCount).coerceAtLeast(0)
+        val r = if (range.isNotBlank()) " · $range" else ""
         val text = when {
+            apiFetching -> "쿠팡 불러오는 중... ${apiPages}페이지 (${apiCount}건)"
+            apiResultActive && detectedCount > 0 -> {
+                val base = "쿠팡 불러오기 완료: ${detectedCount}건 (신규 ${newCount}건 · 이미 저장 ${existingCount}건)$r"
+                if (apiNotice.isNotBlank()) "$base · $apiNotice" else base
+            }
             autoScrolling -> {
                 if (detectedCount > 0) {
-                    val r = if (range.isNotBlank()) " ($range)" else ""
-                    "불러오는 중... 감지: ${detectedCount}건$r"
+                    "불러오는 중... 감지 ${detectedCount}건 (신규 ${newCount}건 · 이미 저장 ${existingCount}건)$r"
                 } else {
                     "불러오는 중... 감지: 0건"
                 }
             }
             detectedCount > 0 -> {
-                val r = if (range.isNotBlank()) " ($range)" else ""
-                "현재 화면 감지: ${detectedCount}건$r"
+                val prefix = if (apiNotice.isNotBlank()) "$apiNotice · " else ""
+                "${prefix}감지 ${detectedCount}건 (신규 ${newCount}건 · 이미 저장 ${existingCount}건)$r"
             }
             !loadError.isNullOrBlank() -> loadError
+            apiNotice.isNotBlank() -> apiNotice
             else -> "현재 화면 감지: 0건 (주문목록 화면으로 이동·로그인해 주세요)"
         }
         statusTv.text = text
-        if (autoScrolling) {
-            statusTv.setBackgroundColor(Color.parseColor("#EEF2FF"))
-            statusTv.setTextColor(Color.parseColor("#4338CA"))
-        } else if (detectedCount == 0 && !loadError.isNullOrBlank()) {
-            statusTv.setBackgroundColor(Color.parseColor("#FEF2F2"))
-            statusTv.setTextColor(Color.parseColor("#B91C1C"))
-        } else {
-            statusTv.setBackgroundColor(Color.parseColor("#F1F5F9"))
-            statusTv.setTextColor(Color.parseColor("#334155"))
+        when {
+            apiFetching || autoScrolling || (apiResultActive && detectedCount > 0) -> {
+                statusTv.setBackgroundColor(Color.parseColor("#EEF2FF"))
+                statusTv.setTextColor(Color.parseColor("#4338CA"))
+            }
+            detectedCount == 0 && !loadError.isNullOrBlank() -> {
+                statusTv.setBackgroundColor(Color.parseColor("#FEF2F2"))
+                statusTv.setTextColor(Color.parseColor("#B91C1C"))
+            }
+            apiNotice.isNotBlank() && !apiResultActive -> {
+                statusTv.setBackgroundColor(Color.parseColor("#FEF3C7"))
+                statusTv.setTextColor(Color.parseColor("#92400E"))
+            }
+            else -> {
+                statusTv.setBackgroundColor(Color.parseColor("#F1F5F9"))
+                statusTv.setTextColor(Color.parseColor("#334155"))
+            }
         }
     }
 
@@ -518,6 +657,16 @@ class OrderImporterActivity : AppCompatActivity() {
         if (destroyed) return
         if (autoScrolling) stopAutoScroll(notify = false)
         if (extractInFlight) return
+        if (apiFetching) {
+            Toast.makeText(this, "쿠팡 불러오는 중이에요. 잠시만 기다려 주세요", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // v1.0.4: API로 불러온 결과가 있으면 그 목록 그대로 미리보기
+        if (apiResultActive && lastScanItems.length() > 0) {
+            applyScanResult(lastScanItems)
+            showPreviewDialog(lastScanItems)
+            return
+        }
         extractInFlight = true
         btnExtract.isEnabled = false
         btnExtract.text = "화면 확인 중..."
@@ -547,10 +696,18 @@ class OrderImporterActivity : AppCompatActivity() {
     private fun showPreviewDialog(items: JSONArray) {
         val n = items.length()
         if (n == 0) return
-        val checked = BooleanArray(n) { true }
+        // v1.0.4: 이미 저장된 항목은 판정해서 기본 미체크 + '이미 저장됨' 표시
+        val existingFlags = try {
+            db().existingFlags(items)
+        } catch (e: Exception) {
+            BooleanArray(n)
+        }
+        val existingN = existingFlags.count { it }
+        val newN = n - existingN
+        val checked = BooleanArray(n) { !existingFlags[it] }
         val rangeText = dateRange(items)
 
-        // 헤더: 날짜 범위 · 전체 건수 + 전체 선택/해제
+        // 헤더: 날짜 범위 · 전체/신규/이미 저장 건수 + 전체 선택/해제
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -559,7 +716,7 @@ class OrderImporterActivity : AppCompatActivity() {
         val headerTv = TextView(this).apply {
             text = buildString {
                 if (rangeText.isNotBlank()) append(rangeText).append(" · ")
-                append("전체 ${n}건")
+                append("전체 ${n}건 · 신규 ${newN}건 · 이미 저장 ${existingN}건")
             }
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(Color.parseColor("#64748B"))
@@ -591,7 +748,7 @@ class OrderImporterActivity : AppCompatActivity() {
         }
 
         val listView = ListView(this).apply {
-            adapter = PreviewAdapter(items, checked) { updateButtons() }
+            adapter = PreviewAdapter(items, checked, existingFlags) { updateButtons() }
             divider = ColorDrawable(Color.parseColor("#E2E8F0"))
             dividerHeight = dp(1)
             layoutParams = LinearLayout.LayoutParams(
@@ -615,9 +772,9 @@ class OrderImporterActivity : AppCompatActivity() {
         }
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("${preset.name} ${n}건 확인")
+            .setTitle("${preset.name} ${n}건 확인 (신규 ${newN}건)")
             .setView(container)
-            .setPositiveButton("선택 저장 (${n}건)", null)
+            .setPositiveButton("선택 저장 (${newN}건)", null)
             .setNegativeButton("취소", null)
             .create()
 
@@ -630,9 +787,8 @@ class OrderImporterActivity : AppCompatActivity() {
                 }
                 if (selected.length() == 0) return@setOnClickListener
                 try {
-                    val db = PurchaseDbHelper(this)
+                    val db = db()
                     val (imp, upd, skp) = db.insertBatchDedup(selected, "webview_import")
-                    db.close()
                     sendBroadcast(
                         Intent(ShoppingNotificationListener.ACTION_PURCHASE_UPDATED)
                             .setPackage(packageName)
@@ -643,6 +799,8 @@ class OrderImporterActivity : AppCompatActivity() {
                         Toast.LENGTH_LONG
                     ).show()
                     dialog.dismiss()
+                    // 저장 후 신규/이미 저장 건수·버튼 라벨 갱신
+                    if (lastScanItems.length() > 0) applyScanResult(lastScanItems)
                 } catch (e: Exception) {
                     Toast.makeText(this, "저장 실패: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
@@ -663,6 +821,7 @@ class OrderImporterActivity : AppCompatActivity() {
     private inner class PreviewAdapter(
         private val items: JSONArray,
         private val checked: BooleanArray,
+        private val existingFlags: BooleanArray,
         private val onChanged: () -> Unit
     ) : BaseAdapter() {
 
@@ -718,8 +877,12 @@ class OrderImporterActivity : AppCompatActivity() {
             val obj = items.optJSONObject(position) ?: JSONObject()
             val date = obj.optString("purchase_date", "").trim()
             val rawTitle = obj.optString("title", "").trim().ifBlank { "(제목 없음)" }
+            val isExisting = position < existingFlags.size && existingFlags[position]
             holder.title.text = if (date.isNotBlank()) "[$date] $rawTitle" else rawTitle
-            holder.meta.text = buildMetaText(obj)
+            holder.title.setTextColor(Color.parseColor(if (isExisting) "#94A3B8" else "#0F172A"))
+            val meta = buildMetaText(obj)
+            holder.meta.text = if (isExisting) "이미 저장됨 · $meta" else meta
+            holder.meta.setTextColor(Color.parseColor(if (isExisting) "#94A3B8" else "#64748B"))
             holder.checkBox.isChecked = checked[position]
             row.setOnClickListener {
                 checked[position] = !checked[position]
@@ -758,7 +921,15 @@ class OrderImporterActivity : AppCompatActivity() {
     }
 
     private fun startAutoScroll() {
-        if (autoScrolling || destroyed) return
+        if (autoScrolling || destroyed || apiFetching) return
+        // v1.0.4: API 결과 화면에서 '더 불러오기'를 누르면 DOM 추출 모드로 돌아간다
+        if (apiResultActive) {
+            apiResultActive = false
+            apiNotice = ""
+            lastScanItems = JSONArray()
+            detectedCount = 0
+            existingCount = 0
+        }
         autoScrolling = true
         autoStep = 0
         autoStableCount = 0
@@ -785,12 +956,116 @@ class OrderImporterActivity : AppCompatActivity() {
     }
 
     // ---------------------------------------------------------------------
+    // v1.0.4: 쿠팡 주문목록 JSON API 전체 불러오기 (실패 시 DOM 폴백)
+    // ---------------------------------------------------------------------
+
+    private fun onCoupangApiClicked() {
+        if (destroyed || preset.key != "coupang") return
+        val btn = btnApiFetch ?: return
+        if (apiFetching) {
+            // 이미 불러오는 중 → 중지 요청 (현재 페이지까지 모은 부분 결과로 마무리)
+            btn.text = "중지 중..."
+            webView.evaluateJavascript(CoupangApi.buildCancelJs()) { _ -> }
+            return
+        }
+        val host = try {
+            Uri.parse(webView.url.orEmpty()).host.orEmpty()
+        } catch (e: Exception) {
+            ""
+        }
+        if (!host.equals("mc.coupang.com", ignoreCase = true)) {
+            Toast.makeText(this, "쿠팡 주문목록 페이지(mc.coupang.com)에서 눌러주세요", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (autoScrolling) stopAutoScroll(notify = false)
+        apiFetching = true
+        apiResultActive = false
+        apiNotice = ""
+        apiPages = 0
+        apiCount = 0
+        btn.text = LABEL_API_STOP
+        updateStatusBar()
+        webView.evaluateJavascript(CoupangApi.buildStartJs()) { raw ->
+            if (destroyed || isFinishing || !apiFetching) return@evaluateJavascript
+            val obj = parseJsObject(raw)
+            if (obj == null || !obj.optBoolean("started", false)) {
+                apiFetching = false
+                btn.text = LABEL_API_FETCH
+                val msg = obj?.optString("error", "").orEmpty()
+                Toast.makeText(
+                    this,
+                    "API 불러오기를 시작하지 못했어요" + (if (msg.isNotBlank()) " ($msg)" else ""),
+                    Toast.LENGTH_SHORT
+                ).show()
+                handleCoupangApiFailure()
+                return@evaluateJavascript
+            }
+            mainHandler.removeCallbacks(apiPollRunnable)
+            mainHandler.postDelayed(apiPollRunnable, API_POLL_INTERVAL_MS)
+        }
+    }
+
+    private fun finishCoupangApiFetch(items: JSONArray, obj: JSONObject) {
+        if (!apiFetching) return
+        apiFetching = false
+        mainHandler.removeCallbacks(apiPollRunnable)
+        btnApiFetch?.text = LABEL_API_FETCH
+        if (items.length() == 0) {
+            handleCoupangApiFailure(obj.optString("error", "").ifBlank { obj.optString("note", "") })
+            return
+        }
+        apiResultActive = true
+        val stopped = obj.optBoolean("stopped", false)
+        val note = obj.optString("note", "").trim()
+        val error = obj.optString("error", "").trim()
+        apiNotice = when {
+            stopped -> "사용자 중지"
+            note.isNotBlank() -> note
+            error.isNotBlank() -> "일부 오류(${CoupangApi.friendlyError(error)})"
+            else -> ""
+        }
+        applyScanResult(items)
+        Toast.makeText(this, "쿠팡 ${apiPages}페이지 · ${items.length()}건 불러왔어요", Toast.LENGTH_SHORT).show()
+        if (!isFinishing && !isDestroyed && activityResumed) showPreviewDialog(items)
+    }
+
+    private fun handleCoupangApiFailure(reason: String = "") {
+        apiFetching = false
+        apiResultActive = false
+        mainHandler.removeCallbacks(apiPollRunnable)
+        btnApiFetch?.text = LABEL_API_FETCH
+        apiNotice = API_FAIL_NOTICE
+        updateStatusBar()
+        Toast.makeText(
+            this,
+            if (reason.isBlank()) API_FAIL_NOTICE else "$API_FAIL_NOTICE (${CoupangApi.friendlyError(reason)})",
+            Toast.LENGTH_LONG
+        ).show()
+        // 기존 DOM 추출기로 폴백: 현재 화면을 다시 스캔하고, 항목이 있으면 미리보기까지 연다
+        mainHandler.postDelayed({
+            if (destroyed || !activityResumed || apiFetching || apiResultActive) return@postDelayed
+            scanNow {
+                if (!destroyed && activityResumed && detectedCount > 0 && !isFinishing && !isDestroyed) {
+                    onExtractClicked()
+                }
+            }
+        }, 400L)
+    }
+
+    // ---------------------------------------------------------------------
     // v1.0.3: 새로고침 · 외부 앱 스킴 차단 · UA 정리
     // ---------------------------------------------------------------------
 
     private fun reloadCurrentPage() {
         if (destroyed || !::webView.isInitialized) return
         lastMainFrameError = null
+        if (apiFetching) {
+            apiFetching = false
+            mainHandler.removeCallbacks(apiPollRunnable)
+            btnApiFetch?.text = LABEL_API_FETCH
+        }
+        apiResultActive = false
+        apiNotice = ""
         if (::statusTv.isInitialized) statusTv.text = "새로고침 중..."
         val current = webView.url
         if (!current.isNullOrBlank() && current.startsWith("http", ignoreCase = true)) {
